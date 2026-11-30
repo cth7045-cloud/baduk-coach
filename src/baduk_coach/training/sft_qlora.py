@@ -242,6 +242,8 @@ def run_sft(
 
     if bnb_config is not None:
         model = prepare_model_for_kbit_training(model)
+    if train_cfg.get("gradient_checkpointing", True):
+        model.config.use_cache = False
 
     peft_config = LoraConfig(
         r=int(lora_cfg["r"]),
@@ -256,7 +258,12 @@ def run_sft(
     rendered_texts: list[str] = []
     for r in rows:
         msgs = format_messages_for_sft(r)
-        text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+        text = tokenizer.apply_chat_template(
+            msgs,
+            tools=r.get("tools") or None,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
         rendered_texts.append(text)
 
     ds = Dataset.from_dict({"text": rendered_texts})
@@ -280,10 +287,15 @@ def run_sft(
         train_dataset=ds,
         **trainer_kwargs,
     )
-    trainer.train()
+    train_result = trainer.train()
     model.save_pretrained(str(out_dir))
     tokenizer.save_pretrained(str(out_dir))
     summary["trained"] = True
+    summary["global_step"] = int(getattr(train_result, "global_step", 0))
+    summary["train_loss"] = round(float(getattr(train_result, "training_loss", 0.0)), 6)
+    (out_dir / "training_summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     return summary
 
 
