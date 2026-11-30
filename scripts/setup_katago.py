@@ -41,6 +41,7 @@ MODELS = {
 KATAGO_URLS = {
     "win_cpu": "https://github.com/lightvector/KataGo/releases/download/v1.18.1/katago-v1.18.1-eigenavx2-windows-x64.zip",
     "linux_cpu": "https://github.com/lightvector/KataGo/releases/download/v1.18.1/katago-v1.18.1-eigenavx2-linux-x64.zip",
+    "linux_cuda132_cudnn9": "https://github.com/lightvector/KataGo/releases/download/v1.18.2/katago-v1.18.2-cuda13.2-cudnn9.24.0-linux-x64.zip",
     "linux_cuda121_cudnn9": "https://github.com/lightvector/KataGo/releases/download/v1.18.2/katago-v1.18.2-cuda12.1-cudnn9.8.0-linux-x64.zip",
     "linux_cuda125_cudnn9": "https://github.com/lightvector/KataGo/releases/download/v1.18.2/katago-v1.18.2-cuda12.5-cudnn9.8.0-linux-x64.zip",
     "linux_cuda125_cudnn8": "https://github.com/lightvector/KataGo/releases/download/v1.18.2/katago-v1.18.2-cuda12.5-cudnn8.9.7-linux-x64.zip",
@@ -52,10 +53,10 @@ KATAGO_URLS = {
 def download_file(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and dest.stat().st_size > 1024 * 100:
-        print(f"[skip] Already exists: {dest}")
+        print(f"[skip] Already exists: {dest}", flush=True)
         return dest
-    print(f"[download] {url} -> {dest}")
-    with requests.get(url, stream=True, timeout=120) as r:
+    print(f"[download] {url} -> {dest}", flush=True)
+    with requests.get(url, stream=True, timeout=(15, 60)) as r:
         r.raise_for_status()
         tmp = dest.with_suffix(dest.suffix + ".part")
         with tmp.open("wb") as f:
@@ -81,7 +82,7 @@ def extract_katago_archive(archive_path: Path, target_dir: Path) -> Path:
 
 
 def _detect_linux_cuda_candidates() -> list[str]:
-    """Order KataGo Linux CUDA builds by detected cuDNN / CUDA runtime availability."""
+    """Order KataGo Linux CUDA builds by detected CUDA (13/12) and cuDNN (9/8) runtime availability."""
     candidates: list[str] = []
     env = build_katago_env()
     try:
@@ -92,17 +93,26 @@ def _detect_linux_cuda_candidates() -> list[str]:
     for d in env.get("LD_LIBRARY_PATH", "").split(":"):
         dp = Path(d)
         if dp.is_dir():
-            for match in dp.glob("libcudnn.so*"):
-                ld_libs.append(match.name)
+            for pattern in ("libcudnn.so*", "libcublas.so*", "libnvrtc.so*"):
+                for match in dp.glob(pattern):
+                    ld_libs.append(match.name)
     combined = out + "\n" + "\n".join(ld_libs)
+    has_cuda13 = "libcublas.so.13" in combined or "libnvrtc.so.13" in combined
+    has_cuda12 = "libcublas.so.12" in combined or "libnvrtc.so.12" in combined
     has_cudnn9 = "libcudnn.so.9" in combined
     has_cudnn8 = "libcudnn.so.8" in combined
-    if has_cudnn9:
-        candidates.extend(["linux_cuda125_cudnn9", "linux_cuda121_cudnn9", "linux_cuda128_cudnn9"])
-    if has_cudnn8:
-        candidates.extend(["linux_cuda125_cudnn8", "linux_cuda121_cudnn8"])
+
+    if has_cuda13:
+        candidates.append("linux_cuda132_cudnn9")
+    if has_cuda12 or not has_cuda13:
+        if has_cudnn9:
+            candidates.extend(["linux_cuda125_cudnn9", "linux_cuda121_cudnn9", "linux_cuda128_cudnn9"])
+        if has_cudnn8:
+            candidates.extend(["linux_cuda125_cudnn8", "linux_cuda121_cudnn8"])
+
     # Fallback full list
     for k in (
+        "linux_cuda132_cudnn9",
         "linux_cuda125_cudnn9",
         "linux_cuda121_cudnn9",
         "linux_cuda125_cudnn8",
