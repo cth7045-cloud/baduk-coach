@@ -1,0 +1,38 @@
+# Binaries, KataGo networks, checkpoints, and generated outputs
+bin/
+models/
+checkpoints/
+outputs/
+renders/
+katago_logs/
+data/raw/
+data/generated/
+*.bin.gz
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.exe
+*.AppImage
+squashfs-root/
+
+# Python environments and caches
+.venv/
+venv/
+env/
+.env
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
