@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import site
 import stat
 import subprocess
 import threading
@@ -14,6 +15,46 @@ from typing import Any
 
 from baduk_coach.core.board import GoBoard
 from baduk_coach.engine.base import AnalysisEngine, EngineAnalysis, MoveInfo
+
+
+def build_katago_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build subprocess environment with Python nvidia/*/lib and system CUDA paths in LD_LIBRARY_PATH."""
+    env = dict(os.environ if base_env is None else base_env)
+    if os.name == "nt":
+        return env
+
+    lib_dirs: list[str] = []
+    site_roots: list[Path] = []
+    try:
+        site_roots.extend(Path(p) for p in site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if user_site:
+            site_roots.append(Path(user_site))
+    except Exception:
+        pass
+
+    for root in site_roots:
+        nvidia_dir = root / "nvidia"
+        if nvidia_dir.is_dir():
+            for sub in sorted(nvidia_dir.glob("*/lib")):
+                if sub.is_dir():
+                    lib_dirs.append(str(sub))
+
+    for sys_dir in ("/usr/local/cuda/lib64", "/usr/lib/x86_64-linux-gnu"):
+        if Path(sys_dir).is_dir():
+            lib_dirs.append(sys_dir)
+
+    existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
+    merged: list[str] = []
+    for p in lib_dirs + existing:
+        if p not in merged:
+            merged.append(p)
+    if merged:
+        env["LD_LIBRARY_PATH"] = ":".join(merged)
+    return env
 
 
 def _is_appimage(path: Path) -> bool:
@@ -56,6 +97,7 @@ def ensure_katago_executable(binary_path: str | Path) -> Path:
                 capture_output=True,
                 text=True,
                 timeout=10,
+                env=build_katago_env(),
             )
             if probe.returncode == 0 and "KataGo" in (probe.stdout + probe.stderr):
                 needs_extract = False
@@ -70,6 +112,7 @@ def ensure_katago_executable(binary_path: str | Path) -> Path:
                 capture_output=True,
                 text=True,
                 timeout=60,
+                env=build_katago_env(),
             )
             if res.returncode != 0:
                 raise RuntimeError(
@@ -133,6 +176,7 @@ class KataGoAnalysisEngine(AnalysisEngine):
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=build_katago_env(),
         )
 
         def _drain_stderr(pipe: Any) -> None:

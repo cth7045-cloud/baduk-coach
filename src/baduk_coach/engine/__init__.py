@@ -7,7 +7,7 @@ from .features import (
     diff_9_region_ownership,
     summarize_position_facts,
 )
-from .katago import KataGoAnalysisEngine, ensure_katago_executable
+from .katago import KataGoAnalysisEngine, build_katago_env, ensure_katago_executable
 from .mock import HeuristicFallbackEngine
 
 __all__ = [
@@ -15,6 +15,7 @@ __all__ = [
     "EngineAnalysis",
     "MoveInfo",
     "KataGoAnalysisEngine",
+    "build_katago_env",
     "ensure_katago_executable",
     "HeuristicFallbackEngine",
     "compute_9_region_ownership",

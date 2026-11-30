@@ -48,6 +48,7 @@ if not os.path.exists("/content/baduk-coach"):
         ),
         new_code_cell(
             """# [Cell 2] KataGo CUDA v1.18.2 + FP16 + b10c512 신경망 설치 (AppImage 시 --appimage-extract 자동 처리)
+!apt-get -qq update && (apt-get -qq install -y libzip4 || apt-get -qq install -y libzip5 || true)
 !python scripts/setup_katago.py --preset colab-t4
 """
         ),

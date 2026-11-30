@@ -21,7 +21,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from baduk_coach.core.board import GoBoard
-from baduk_coach.engine.katago import KataGoAnalysisEngine, ensure_katago_executable
+from baduk_coach.engine.katago import KataGoAnalysisEngine, build_katago_env, ensure_katago_executable
 
 MODELS = {
     "fast_b10": (
@@ -83,12 +83,20 @@ def extract_katago_archive(archive_path: Path, target_dir: Path) -> Path:
 def _detect_linux_cuda_candidates() -> list[str]:
     """Order KataGo Linux CUDA builds by detected cuDNN / CUDA runtime availability."""
     candidates: list[str] = []
+    env = build_katago_env()
     try:
         out = subprocess.check_output(["ldconfig", "-p"], text=True, stderr=subprocess.DEVNULL)
     except Exception:
         out = ""
-    has_cudnn9 = "libcudnn.so.9" in out
-    has_cudnn8 = "libcudnn.so.8" in out
+    ld_libs: list[str] = []
+    for d in env.get("LD_LIBRARY_PATH", "").split(":"):
+        dp = Path(d)
+        if dp.is_dir():
+            for match in dp.glob("libcudnn.so*"):
+                ld_libs.append(match.name)
+    combined = out + "\n" + "\n".join(ld_libs)
+    has_cudnn9 = "libcudnn.so.9" in combined
+    has_cudnn8 = "libcudnn.so.8" in combined
     if has_cudnn9:
         candidates.extend(["linux_cuda125_cudnn9", "linux_cuda121_cudnn9", "linux_cuda128_cudnn9"])
     if has_cudnn8:
@@ -109,9 +117,18 @@ def _detect_linux_cuda_candidates() -> list[str]:
 def _verify_katago_binary(bin_path: Path, model_path: Path, cfg_path: Path) -> bool:
     try:
         exe = ensure_katago_executable(bin_path)
-        proc = subprocess.run([str(exe), "version"], capture_output=True, text=True, timeout=15)
+        env = build_katago_env()
+        proc = subprocess.run([str(exe), "version"], capture_output=True, text=True, timeout=15, env=env)
         if proc.returncode != 0:
             print(f"[warn] katago version failed: {proc.stderr or proc.stdout}")
+            if os.name != "nt":
+                try:
+                    ldd = subprocess.run(["ldd", str(exe)], capture_output=True, text=True, timeout=10, env=env)
+                    missing = [ln.strip() for ln in ldd.stdout.splitlines() if "not found" in ln]
+                    if missing:
+                        print(f"[warn] ldd missing libraries: {missing}")
+                except Exception:
+                    pass
             return False
         engine = KataGoAnalysisEngine(exe, model_path, cfg_path, default_timeout_sec=45.0)
         try:

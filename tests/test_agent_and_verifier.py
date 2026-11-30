@@ -7,10 +7,11 @@ from baduk_coach.agent.llm_backends import DeterministicToolPlannerBackend
 from baduk_coach.core.sgf import board_at_move, load_sgf
 from baduk_coach.data.sgf_corpus import build_sgf_commentary_corpus
 from baduk_coach.data.trajectory_collector import collect_trajectories_from_sgf
+from baduk_coach.engine.katago import build_katago_env
 from baduk_coach.engine.mock import HeuristicFallbackEngine
 from baduk_coach.tools.toolkit import BadukToolkit
 from baduk_coach.training.rl_verifier import run_dpo_or_grpo
-from baduk_coach.training.sft_qlora import run_sft
+from baduk_coach.training.sft_qlora import build_sft_config_and_trainer_kwargs, run_sft
 from baduk_coach.verifier.checker import HallucinationVerifier
 
 
@@ -127,3 +128,48 @@ def test_dataset_pipeline_and_training_dry_runs(tmp_path: Path):
         dry_run=True,
     )
     assert dpo_dry["dry_run"] is True
+
+
+def test_colab_compat_helpers(tmp_path: Path):
+    env = build_katago_env({"PATH": ""})
+    assert isinstance(env, dict)
+
+    class ModernSFTConfig:
+        def __init__(self, output_dir, dataset_text_field=None, max_length=None, warmup_steps=0, **kwargs):
+            pass
+
+    class ModernSFTTrainer:
+        def __init__(self, model=None, args=None, train_dataset=None, processing_class=None):
+            pass
+
+    cfg_kw, trn_kw = build_sft_config_and_trainer_kwargs(
+        train_cfg={"max_seq_length": 2048, "fp16": True, "bf16": False},
+        is_vlm=False,
+        out_dir=tmp_path,
+        sft_config_cls=ModernSFTConfig,
+        trainer_cls=ModernSFTTrainer,
+        tokenizer="tok",
+    )
+    assert cfg_kw["dataset_text_field"] == "text"
+    assert cfg_kw["max_length"] == 2048
+    assert "warmup_ratio" not in cfg_kw and cfg_kw["warmup_steps"] == 2
+    assert trn_kw == {"processing_class": "tok"}
+
+    class LegacyArgs:
+        def __init__(self, output_dir, warmup_ratio=0.0, **kwargs):
+            pass
+
+    class LegacyTrainer:
+        def __init__(self, model=None, args=None, train_dataset=None, tokenizer=None, dataset_text_field=None, max_seq_length=None):
+            pass
+
+    cfg_kw2, trn_kw2 = build_sft_config_and_trainer_kwargs(
+        train_cfg={"max_seq_length": 1024, "warmup_ratio": 0.05},
+        is_vlm=True,
+        out_dir=tmp_path,
+        sft_config_cls=LegacyArgs,
+        trainer_cls=LegacyTrainer,
+        tokenizer="tok2",
+    )
+    assert cfg_kw2["warmup_ratio"] == 0.05 and cfg_kw2["remove_unused_columns"] is False
+    assert trn_kw2 == {"tokenizer": "tok2", "dataset_text_field": "text", "max_seq_length": 1024}

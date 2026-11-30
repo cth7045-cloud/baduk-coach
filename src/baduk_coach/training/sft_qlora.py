@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from pathlib import Path
 from typing import Any
@@ -83,6 +84,62 @@ def format_messages_for_sft(row: dict[str, Any]) -> list[dict[str, Any]]:
     return normalized
 
 
+def build_sft_config_and_trainer_kwargs(
+    train_cfg: dict[str, Any],
+    is_vlm: bool,
+    out_dir: Path,
+    sft_config_cls: Any,
+    trainer_cls: Any,
+    tokenizer: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build signature-safe kwargs for SFTConfig/TrainingArguments and SFTTrainer across TRL versions."""
+    cfg_params = set(inspect.signature(sft_config_cls.__init__).parameters.keys())
+    trn_params = set(inspect.signature(trainer_cls.__init__).parameters.keys())
+    max_seq = int(train_cfg.get("max_seq_length", 2048))
+
+    config_kwargs: dict[str, Any] = {
+        "output_dir": str(out_dir),
+        "per_device_train_batch_size": int(train_cfg.get("per_device_train_batch_size", 1)),
+        "gradient_accumulation_steps": int(train_cfg.get("gradient_accumulation_steps", 8)),
+        "learning_rate": float(train_cfg.get("learning_rate", 2e-4)),
+        "num_train_epochs": float(train_cfg.get("num_train_epochs", 1)),
+        "max_steps": int(train_cfg.get("max_steps", -1)),
+        "lr_scheduler_type": str(train_cfg.get("lr_scheduler_type", "cosine")),
+        "fp16": bool(train_cfg.get("fp16", True)),
+        "bf16": bool(train_cfg.get("bf16", False)),
+        "gradient_checkpointing": bool(train_cfg.get("gradient_checkpointing", True)),
+        "optim": str(train_cfg.get("optim", "paged_adamw_8bit")),
+        "logging_steps": int(train_cfg.get("logging_steps", 5)),
+        "save_steps": int(train_cfg.get("save_steps", 25)),
+        "report_to": str(train_cfg.get("report_to", "none")),
+        "remove_unused_columns": False if is_vlm else True,
+    }
+    if "warmup_ratio" in cfg_params:
+        config_kwargs["warmup_ratio"] = float(train_cfg.get("warmup_ratio", 0.05))
+    elif "warmup_steps" in cfg_params:
+        config_kwargs["warmup_steps"] = 2
+
+    trainer_kwargs: dict[str, Any] = {}
+    if "processing_class" in trn_params:
+        trainer_kwargs["processing_class"] = tokenizer
+    elif "tokenizer" in trn_params:
+        trainer_kwargs["tokenizer"] = tokenizer
+
+    if "dataset_text_field" in cfg_params:
+        config_kwargs["dataset_text_field"] = "text"
+    elif "dataset_text_field" in trn_params:
+        trainer_kwargs["dataset_text_field"] = "text"
+
+    if "max_length" in cfg_params:
+        config_kwargs["max_length"] = max_seq
+    elif "max_seq_length" in cfg_params:
+        config_kwargs["max_seq_length"] = max_seq
+    elif "max_seq_length" in trn_params:
+        trainer_kwargs["max_seq_length"] = max_seq
+
+    return config_kwargs, trainer_kwargs
+
+
 def run_sft(
     config_path: str | Path,
     profile: str | None = None,
@@ -138,7 +195,10 @@ def run_sft(
     from datasets import Dataset
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, TrainingArguments
+    import trl
     from trl import SFTTrainer
+
+    sft_config_cls = getattr(trl, "SFTConfig", TrainingArguments)
 
     compute_dtype = torch.bfloat16 if train_cfg.get("bf16") else torch.float16
     bnb_config = None
@@ -204,32 +264,21 @@ def run_sft(
     out_dir = Path(train_cfg["output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    t_args = TrainingArguments(
-        output_dir=str(out_dir),
-        per_device_train_batch_size=int(train_cfg.get("per_device_train_batch_size", 1)),
-        gradient_accumulation_steps=int(train_cfg.get("gradient_accumulation_steps", 8)),
-        learning_rate=float(train_cfg.get("learning_rate", 2e-4)),
-        num_train_epochs=float(train_cfg.get("num_train_epochs", 1)),
-        max_steps=int(train_cfg.get("max_steps", -1)),
-        warmup_ratio=float(train_cfg.get("warmup_ratio", 0.05)),
-        lr_scheduler_type=str(train_cfg.get("lr_scheduler_type", "cosine")),
-        fp16=bool(train_cfg.get("fp16", True)),
-        bf16=bool(train_cfg.get("bf16", False)),
-        gradient_checkpointing=bool(train_cfg.get("gradient_checkpointing", True)),
-        optim=str(train_cfg.get("optim", "paged_adamw_8bit")),
-        logging_steps=int(train_cfg.get("logging_steps", 5)),
-        save_steps=int(train_cfg.get("save_steps", 25)),
-        report_to=str(train_cfg.get("report_to", "none")),
-        remove_unused_columns=False if is_vlm else True,
+    config_kwargs, trainer_kwargs = build_sft_config_and_trainer_kwargs(
+        train_cfg=train_cfg,
+        is_vlm=is_vlm,
+        out_dir=out_dir,
+        sft_config_cls=sft_config_cls,
+        trainer_cls=SFTTrainer,
+        tokenizer=tokenizer,
     )
+    t_args = sft_config_cls(**config_kwargs)
 
     trainer = SFTTrainer(
         model=model,
         args=t_args,
         train_dataset=ds,
-        processing_class=tokenizer,
-        dataset_text_field="text",
-        max_seq_length=int(train_cfg.get("max_seq_length", 2048)),
+        **trainer_kwargs,
     )
     trainer.train()
     model.save_pretrained(str(out_dir))
