@@ -1,0 +1,66 @@
+# Stage 1 (30급 → 20급) Board-Encoder + LLM Curriculum Training Config
+stage: stage1_30k_to_20k
+
+presets:
+  rtx4090_24gb:
+    encoder:
+      in_channels: 14
+      hidden_dim: 192
+      num_blocks: 8
+      max_board_size: 19
+      batch_size: 64
+      epochs: 8
+      lr: 1.5e-3
+      weight_decay: 1.0e-4
+    align:
+      base_model: Qwen/Qwen2.5-7B-Instruct
+      llm_hidden_size: 3584
+      load_in_4bit: true
+      bf16: true
+      lora_r: 32
+      lora_alpha: 64
+      lora_dropout: 0.05
+      target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+      warmup_projector_steps: 200
+      epochs: 2
+      batch_size: 4
+      grad_accum: 4
+      lr: 1.5e-4
+      projector_lr: 5.0e-4
+      max_seq_length: 1024
+      aux_loss_weight: 0.25
+
+  a100_80gb:
+    encoder:
+      in_channels: 14
+      hidden_dim: 256
+      num_blocks: 12
+      max_board_size: 19
+      batch_size: 128
+      epochs: 10
+      lr: 1.5e-3
+      weight_decay: 1.0e-4
+    align:
+      base_model: Qwen/Qwen2.5-14B-Instruct
+      llm_hidden_size: 5120
+      load_in_4bit: false
+      bf16: true
+      lora_r: 32
+      lora_alpha: 64
+      lora_dropout: 0.05
+      target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+      warmup_projector_steps: 200
+      epochs: 3
+      batch_size: 8
+      grad_accum: 2
+      lr: 1.0e-4
+      projector_lr: 3.0e-4
+      max_seq_length: 1024
+      aux_loss_weight: 0.25
+
+active_profile: rtx4090_24gb
+
+data:
+  train_jsonl: data/curriculum/stage1_train.jsonl
+  exam_jsonl: data/curriculum/stage1_exam.jsonl
+  output_dir: checkpoints/stage1_board_lm

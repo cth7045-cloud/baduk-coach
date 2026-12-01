@@ -282,13 +282,14 @@ class GoBoard:
         if captured and temp_hash in self.position_hashes:
             return False, "superko_violation", [], None, self.position_hash
 
-        # Simple ko detection: single stone captured by a single stone with 1 liberty
+        # Simple ko detection: single stone captured by an isolated single stone (no friendly neighbors) with 1 liberty
         new_ko: tuple[int, int] | None = None
-        if len(captured) == 1 and len(own_chain) == 1:
-            # Count exact liberties of own single stone
-            own_libs = sum(1 for ar, ac in self._neighbors(r, c) if temp_grid[ar][ac] == EMPTY)
-            if own_libs == 1:
-                new_ko = captured[0]
+        if len(captured) == 1:
+            has_friendly_nbr = any(temp_grid[ar][ac] == color_int for ar, ac in self._neighbors(r, c))
+            if not has_friendly_nbr:
+                own_libs = sum(1 for ar, ac in self._neighbors(r, c) if temp_grid[ar][ac] == EMPTY)
+                if own_libs == 1:
+                    new_ko = captured[0]
 
         return True, "ok", captured, new_ko, temp_hash
 
