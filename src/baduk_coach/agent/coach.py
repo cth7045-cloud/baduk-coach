@@ -13,7 +13,7 @@ from baduk_coach.tools.toolkit import BadukToolkit, ToolInvocationRecord
 from baduk_coach.verifier.checker import HallucinationVerifier, VerificationResult
 
 from .llm_backends import LLMBackend
-from .prompts import SYSTEM_PROMPT_KO
+from .prompts import SYSTEM_PROMPT_KO, build_textbook_system_prompt
 
 
 @dataclass
@@ -23,6 +23,8 @@ class AgentTurnResult:
     rendered_images: list[str]
     verification: VerificationResult
     messages_delta: list[dict[str, Any]] = field(default_factory=list)
+    diagrams: list[dict[str, Any]] = field(default_factory=list)
+    textbook_principles: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -55,7 +57,8 @@ class BadukCoachAgent:
         toolkit: BadukToolkit,
         backend: LLMBackend,
         verifier: HallucinationVerifier | None = None,
-        system_prompt: str = SYSTEM_PROMPT_KO,
+        system_prompt: str | None = None,
+        skill_level: str = "중급",
         max_tool_steps: int = 6,
         auto_retry_on_hallucination: bool = True,
     ) -> None:
@@ -63,11 +66,16 @@ class BadukCoachAgent:
         self.toolkit = toolkit
         self.backend = backend
         self.verifier = verifier or HallucinationVerifier()
-        self.system_prompt = system_prompt
+        self.skill_level = skill_level
+        self.system_prompt = system_prompt if system_prompt is not None else build_textbook_system_prompt(skill_level)
         self.max_tool_steps = max_tool_steps
         self.auto_retry_on_hallucination = auto_retry_on_hallucination
         self.messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
-        self.turn_context: dict[str, Any] = {"last_coords": [], "last_weak_anchor": None}
+        self.turn_context: dict[str, Any] = {
+            "last_coords": [],
+            "last_weak_anchor": None,
+            "skill_level": skill_level,
+        }
         self.verifications: list[dict[str, Any]] = []
         self.rendered_images: list[str] = []
 
@@ -85,6 +93,8 @@ class BadukCoachAgent:
 
         turn_tool_calls: list[dict[str, Any]] = []
         turn_images: list[str] = []
+        turn_diagrams: list[dict[str, Any]] = []
+        turn_principles: list[dict[str, Any]] = []
         final_answer = ""
         retried_once = False
 
@@ -122,6 +132,18 @@ class BadukCoachAgent:
                         turn_images.append(img_p)
                         self.rendered_images.append(img_p)
                         pending_images.append(img_p)
+                    elif t_name == "build_textbook_diagrams" and isinstance(t_out, dict):
+                        sheet_p = t_out.get("sheet_image_path")
+                        if sheet_p:
+                            pending_images.append(str(sheet_p))
+                        for d in t_out.get("diagrams") or []:
+                            turn_diagrams.append(d)
+                            if d.get("image_path"):
+                                img_p = str(d["image_path"])
+                                turn_images.append(img_p)
+                                self.rendered_images.append(img_p)
+                    elif t_name == "retrieve_textbook_principles" and isinstance(t_out, dict):
+                        turn_principles = list(t_out.get("principles") or [])
 
                     self.messages.append(
                         {
@@ -136,7 +158,7 @@ class BadukCoachAgent:
                     self.messages.append(
                         {
                             "role": "user",
-                            "content": "방금 생성한 바둑판/Ownership 히트맵 이미지를 함께 참고하여 수읽기 근거를 설명해 주세요.",
+                            "content": "방금 생성한 바둑판/교과서 비교 도면(<1도>~<4도>) 이미지를 함께 참고하여 수읽기 근거를 설명해 주세요.",
                             "image_paths": pending_images,
                         }
                     )
@@ -152,8 +174,8 @@ class BadukCoachAgent:
                     {
                         "role": "user",
                         "content": (
-                            f"[시스템 검증 경고] 직전 답변에 다음 팩트 모순이 감지되었습니다: {issue_txt}. "
-                            "도구 출력과 정확히 일치하도록 좌표, 활로, 승률, 집 차이를 수정해 다시 답변하세요."
+                            f"[시스템 검증 경고] 직전 답변에 다음 팩트/형식 모순이 감지되었습니다: {issue_txt}. "
+                            "도구 출력과 정확히 일치하도록 좌표, 활로, 승률, 집 차이, 도면 번호를 수정해 순수 한국어로 다시 답변하세요."
                         ),
                     }
                 )
@@ -167,6 +189,8 @@ class BadukCoachAgent:
                 rendered_images=turn_images,
                 verification=ver,
                 messages_delta=self.messages[start_idx:],
+                diagrams=turn_diagrams,
+                textbook_principles=turn_principles,
             )
 
         # Fallback if max_tool_steps exhausted
@@ -178,6 +202,8 @@ class BadukCoachAgent:
             rendered_images=turn_images,
             verification=ver,
             messages_delta=self.messages[start_idx:],
+            diagrams=turn_diagrams,
+            textbook_principles=turn_principles,
         )
 
     def _update_context_from_tool(self, tool_name: str, result: dict[str, Any]) -> None:

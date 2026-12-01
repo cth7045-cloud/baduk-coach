@@ -44,9 +44,14 @@ class VerificationResult:
 
 
 class HallucinationVerifier:
-    """Validates coordinates, stone occupancy, legality, liberties/eyes, and evaluation consistency."""
+    """Validates coordinates, stone occupancy, legality, liberties/eyes, evals, tags, language, and diagrams."""
 
-    def __init__(self, weights: dict[str, float] | None = None) -> None:
+    def __init__(
+        self,
+        weights: dict[str, float] | None = None,
+        strict_textbook_format: bool = False,
+    ) -> None:
+        self.strict_textbook_format = strict_textbook_format
         self.weights = {
             "pass_bonus": 1.0,
             "coord_penalty": -0.4,
@@ -55,6 +60,9 @@ class HallucinationVerifier:
             "liberty_eye_penalty": -0.5,
             "eval_direction_penalty": -0.5,
             "ungrounded_penalty": -0.4,
+            "raw_tag_leak_penalty": -0.6,
+            "language_leak_penalty": -0.5,
+            "diagram_penalty": -0.4,
             **(weights or {}),
         }
 
@@ -107,6 +115,14 @@ class HallucinationVerifier:
                     wr = float(res["root_winrate_for_player"])
                     sc = float(res["root_score_for_player"])
                     snaps.append({"wr_b": wr if p == "B" else 1.0 - wr, "score_b": sc if p == "B" else -sc})
+            elif name == "build_textbook_diagrams":
+                if "root_winrate_black" in res and "root_score_lead_black" in res:
+                    snaps.append(
+                        {"wr_b": float(res["root_winrate_black"]), "score_b": float(res["root_score_lead_black"])}
+                    )
+                for d in res.get("diagrams", []):
+                    if "winrate_black" in d and "score_lead_black" in d:
+                        snaps.append({"wr_b": float(d["winrate_black"]), "score_b": float(d["score_lead_black"])})
         return snaps
 
     def verify(
@@ -307,6 +323,75 @@ class HallucinationVerifier:
                 )
             )
             rewards["ungrounded"] = pen
+
+        # 7. Raw tag leakage check (<tool_call>, <tool_response>, <|im_start|>, <|im_end|>)
+        if re.search(r"</?(?:tool_call|tool_response)\b|<\|im_(?:start|end)\|>", response_text, re.IGNORECASE):
+            pen = self.weights["raw_tag_leak_penalty"]
+            issues.append(
+                VerificationIssue(
+                    code="raw_tag_leakage",
+                    severity="error",
+                    message="Response leaked internal tool/chat template tags.",
+                    penalty=pen,
+                )
+            )
+            rewards["raw_tag_leak"] = pen
+
+        # 8. Foreign language leakage check (Simplified/unexpected Chinese sentences outside short Korean Hanja parens)
+        text_no_parens = re.sub(r"\([\u4e00-\u9fff]{1,4}\)", "", response_text)
+        has_long_cjk = bool(re.search(r"[\u4e00-\u9fff]{4,}", text_no_parens))
+        has_simplified_leak = bool(
+            re.search(r"[这那吗呢吧个为对会说时来后们国学问选择应该结果局面没里着过给让把被]", text_no_parens)
+        )
+        if has_long_cjk or has_simplified_leak:
+            pen = self.weights["language_leak_penalty"]
+            issues.append(
+                VerificationIssue(
+                    code="foreign_language_leak",
+                    severity="error",
+                    message="Response contains non-Korean Chinese text leakage.",
+                    penalty=pen,
+                )
+            )
+            rewards["language_leak"] = pen
+
+        # 9. Textbook diagram number consistency (<1도>..<N도>)
+        dia_recs = [
+            r
+            for r in tool_trace
+            if r.tool_name == "build_textbook_diagrams"
+            and isinstance(r.result, dict)
+            and r.result.get("diagrams")
+        ]
+        if dia_recs:
+            n_dia = len(dia_recs[-1].result["diagrams"])
+            cited_nums = [int(m.group(1)) for m in re.finditer(r"<\s*(\d+)\s*도\s*>", response_text)]
+            out_of_range = [n for n in cited_nums if n < 1 or n > n_dia]
+            if out_of_range:
+                pen = self.weights["diagram_penalty"]
+                issues.append(
+                    VerificationIssue(
+                        code="invalid_diagram_number",
+                        severity="error",
+                        message=f"Cited out-of-range textbook diagram(s) {out_of_range}; only 1..{n_dia} exist.",
+                        penalty=pen,
+                    )
+                )
+                rewards["diagram"] = pen
+            elif self.strict_textbook_format:
+                required_nums = set(range(1, min(3, n_dia) + 1))
+                missing_nums = sorted(required_nums - set(cited_nums))
+                if missing_nums:
+                    pen = self.weights["diagram_penalty"]
+                    issues.append(
+                        VerificationIssue(
+                            code="missing_textbook_diagrams",
+                            severity="error",
+                            message=f"Textbook format requires citations for diagrams {missing_nums}.",
+                            penalty=pen,
+                        )
+                    )
+                    rewards["diagram"] = pen
 
         errors = [i for i in issues if i.severity == "error"]
         if not errors:

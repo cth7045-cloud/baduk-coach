@@ -1,0 +1,120 @@
+# Vast.ai Open-Source Training Presets for Textbook-Style Multi-Diagram Baduk Coach (v2)
+stage: vast_textbook_v2
+
+presets:
+  rtx4090_24gb_qwen14b:
+    model:
+      name_or_path: Qwen/Qwen2.5-14B-Instruct
+      is_vlm: false
+    quantization:
+      load_in_4bit: true
+      bnb_4bit_quant_type: nf4
+      bnb_4bit_use_double_quant: true
+      bnb_4bit_compute_dtype: bfloat16
+    lora:
+      r: 32
+      lora_alpha: 64
+      lora_dropout: 0.05
+      target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+    training:
+      output_dir: checkpoints/baduk-coach-textbook-14b
+      per_device_train_batch_size: 2
+      gradient_accumulation_steps: 8
+      learning_rate: 1.2e-4
+      num_train_epochs: 3
+      fp16: false
+      bf16: true
+      gradient_checkpointing: true
+      optim: paged_adamw_8bit
+      max_seq_length: 4096
+      logging_steps: 10
+      save_steps: 100
+
+  rtx4090_24gb_vlm7b:
+    model:
+      name_or_path: Qwen/Qwen2.5-VL-7B-Instruct
+      is_vlm: true
+      min_pixels: 200704
+      max_pixels: 602112
+    quantization:
+      load_in_4bit: true
+      bnb_4bit_quant_type: nf4
+      bnb_4bit_use_double_quant: true
+      bnb_4bit_compute_dtype: bfloat16
+    lora:
+      r: 32
+      lora_alpha: 64
+      lora_dropout: 0.05
+      target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+    training:
+      output_dir: checkpoints/baduk-coach-textbook-vlm7b
+      per_device_train_batch_size: 1
+      gradient_accumulation_steps: 16
+      learning_rate: 1.0e-4
+      num_train_epochs: 3
+      fp16: false
+      bf16: true
+      gradient_checkpointing: true
+      optim: paged_adamw_8bit
+      max_seq_length: 4096
+      logging_steps: 10
+      save_steps: 100
+
+  a100_80gb_qwen14b:
+    model:
+      name_or_path: Qwen/Qwen2.5-14B-Instruct
+      is_vlm: false
+    quantization:
+      load_in_4bit: false
+      torch_dtype: bfloat16
+    lora:
+      r: 32
+      lora_alpha: 64
+      lora_dropout: 0.05
+      target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+    training:
+      output_dir: checkpoints/baduk-coach-textbook-a100-14b
+      per_device_train_batch_size: 4
+      gradient_accumulation_steps: 4
+      learning_rate: 1.0e-4
+      num_train_epochs: 3
+      fp16: false
+      bf16: true
+      gradient_checkpointing: true
+      optim: adamw_torch
+      max_seq_length: 4096
+      logging_steps: 10
+      save_steps: 100
+
+active_profile: rtx4090_24gb_qwen14b
+
+data:
+  train_jsonl: data/generated/textbook/sft_textbook_trajectories.jsonl
+  dpo_jsonl: data/generated/textbook/dpo_textbook_pairs.jsonl
+  grpo_jsonl: data/generated/textbook/grpo_textbook_prompts.jsonl
+  textbook_kb_jsonl: data/textbook_kb/textbook_principles.jsonl
+
+rl:
+  dpo:
+    beta: 0.1
+    learning_rate: 5.0e-6
+    num_train_epochs: 1
+    max_length: 4096
+    max_prompt_length: 2048
+    output_dir: checkpoints/baduk-coach-textbook-dpo
+  grpo:
+    num_generations: 4
+    learning_rate: 2.0e-6
+    max_completion_length: 1280
+    output_dir: checkpoints/baduk-coach-textbook-grpo
+    verifier_reward_weights:
+      pass_bonus: 1.0
+      coord_penalty: -0.4
+      occupancy_penalty: -0.5
+      legality_penalty: -0.6
+      liberty_eye_penalty: -0.5
+      eval_direction_penalty: -0.5
+      ungrounded_penalty: -0.4
+      raw_tag_leak_penalty: -0.6
+      language_leak_penalty: -0.5
+      diagram_penalty: -0.4

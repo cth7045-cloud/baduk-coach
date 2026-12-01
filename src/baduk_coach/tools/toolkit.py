@@ -1,4 +1,4 @@
-"""Executable 7-tool BadukToolkit backed by Layer 1 GoBoard + Layer 2 KataGo + Pillow Renderer."""
+"""Executable 9-tool BadukToolkit backed by Layer 1 GoBoard + Layer 2 KataGo + Pillow Renderer + Textbook KB."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from baduk_coach.engine.features import (
     group_ownership_stats,
     summarize_position_facts,
 )
+from baduk_coach.knowledge.textbook_kb import TextbookKnowledgeBase
 from baduk_coach.vision.renderer import BoardRenderer
 
 
@@ -45,6 +46,7 @@ class BadukToolkit:
         renderer: BoardRenderer | None = None,
         output_dir: str | Path = "renders",
         default_visits: int = 100,
+        kb: TextbookKnowledgeBase | None = None,
     ) -> None:
         self.board = board
         self.engine = engine
@@ -52,6 +54,7 @@ class BadukToolkit:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.default_visits = default_visits
+        self.kb = kb or TextbookKnowledgeBase()
         self.trace: list[ToolInvocationRecord] = []
         self._render_counter = 0
 
@@ -506,6 +509,367 @@ class BadukToolkit:
             image_path=meta["image_path"],
         )
 
+    def _validate_variation(self, raw_moves: list[str], max_len: int) -> tuple[list[str], GoBoard]:
+        """Sequentially validate a PV/variation on a cloned board and return legal moves + end board."""
+        sim = self.board.clone()
+        legal_seq: list[str] = []
+        for mv in raw_moves:
+            if len(legal_seq) >= max_len:
+                break
+            m_str = str(mv).strip().upper()
+            if not m_str or m_str == "PASS":
+                break
+            res = sim.play(sim.to_play, m_str, allow_out_of_turn=False)
+            if not res.legal:
+                break
+            legal_seq.append(res.move)
+        return legal_seq, sim
+
+    def build_textbook_diagrams(
+        self,
+        focus_move: str | None = None,
+        compare_move: str | None = None,
+        region: str | None = "auto",
+        max_pv_len: int = 6,
+        visits: int | None = None,
+    ) -> dict[str, Any]:
+        """Build <1도>~<4도> textbook-style comparison diagrams grounded in KataGo reading."""
+        v = int(visits or self.default_visits)
+        pv_cap = max(2, min(10, int(max_pv_len or 6)))
+        player = self.board.to_play
+        opp = opponent_of(player)
+
+        root_ana = self.engine.analyze(
+            self.board,
+            max_visits=v,
+            include_ownership=True,
+            include_ownership_stdev=False,
+        )
+        top_moves = root_ana.move_infos
+        if not top_moves:
+            return self._record(
+                "build_textbook_diagrams",
+                {"focus_move": focus_move, "compare_move": compare_move, "region": region},
+                {"error": "no_moves_from_engine", "diagrams": []},
+            )
+
+        # 1. Best move & verified <3도> PV
+        best_info = top_moves[0]
+        best_move = best_info.move
+        raw_best_pv = list(best_info.pv) if best_info.pv else [best_move]
+        if raw_best_pv[0].upper() != best_move.upper():
+            raw_best_pv = [best_move] + raw_best_pv
+        best_seq, b_best_end = self._validate_variation(raw_best_pv, pv_cap)
+
+        best_score_p = best_info.score_lead_for(player)
+        best_wr_p = best_info.winrate_for(player)
+
+        # 2. Alternative / failure move for <2도>
+        alt_move: str | None = None
+        for cand in (focus_move, compare_move):
+            if cand:
+                c_up = str(cand).strip().upper()
+                if c_up != best_move.upper() and self.board.is_legal(player, c_up)[0]:
+                    alt_move = c_up
+                    break
+
+        if alt_move is None:
+            for mi in top_moves[1:]:
+                if mi.move.upper() != best_move.upper() and self.board.is_legal(player, mi.move)[0]:
+                    alt_move = mi.move
+                    if len(top_moves) >= 3 and abs(mi.score_lead_for(player) - best_score_p) < 0.25:
+                        # Prefer a more instructive contrast if top2 is almost identical
+                        for mi3 in top_moves[2:]:
+                            if mi3.move.upper() != best_move.upper() and self.board.is_legal(player, mi3.move)[0]:
+                                alt_move = mi3.move
+                                break
+                    break
+
+        if alt_move is None:
+            for lm in self.board.legal_moves(player):
+                if lm != "pass" and lm.upper() != best_move.upper():
+                    alt_move = lm
+                    break
+
+        alt_seq: list[str] = []
+        b_alt_end: GoBoard | None = None
+        ana_alt = None
+        region_tradeoff: dict[str, Any] = {}
+        score_vs_best = 0.0
+
+        if alt_move:
+            b_alt_start = self.board.clone()
+            b_alt_start.play(player, alt_move)
+            ana_alt = self.engine.analyze(
+                b_alt_start,
+                max_visits=max(35, v // 2),
+                include_ownership=True,
+                include_ownership_stdev=False,
+            )
+            opp_pv = ana_alt.move_infos[0].pv[: pv_cap - 1] if ana_alt.move_infos else []
+            alt_seq, b_alt_end = self._validate_variation([alt_move] + opp_pv, pv_cap)
+            alt_score_p = ana_alt.score_lead_for(player)
+            score_vs_best = round(alt_score_p - best_score_p, 2)
+
+            b_best_start = self.board.clone()
+            b_best_start.play(player, best_move)
+            ana_best_start = self.engine.analyze(
+                b_best_start,
+                max_visits=max(35, v // 2),
+                include_ownership=True,
+                include_ownership_stdev=False,
+            )
+            if ana_alt.ownership and ana_best_start.ownership:
+                diffs = diff_9_region_ownership(
+                    ana_alt.ownership, ana_best_start.ownership, self.board.size, perspective=player
+                )
+                sorted_regs = sorted(
+                    diffs.items(), key=lambda kv: abs(kv[1]["delta_for_player"]), reverse=True
+                )
+                region_tradeoff = {k: val for k, val in sorted_regs[:3] if abs(val["delta_for_player"]) >= 0.25}
+
+        # 3. Opponent alternative branch after best_move for <4도>
+        branch_seq: list[str] = []
+        b_branch_end: GoBoard | None = None
+        ana_after_best = None
+        b_after_best = self.board.clone()
+        if b_after_best.play(player, best_move).legal:
+            ana_after_best = self.engine.analyze(
+                b_after_best,
+                max_visits=max(35, v // 2),
+                include_ownership=False,
+                include_ownership_stdev=False,
+            )
+            main_opp_reply = best_seq[1] if len(best_seq) >= 2 else (
+                ana_after_best.move_infos[0].move if ana_after_best.move_infos else None
+            )
+            for mi in ana_after_best.move_infos:
+                if mi.move != "pass" and mi.move != main_opp_reply and b_after_best.is_legal(opp, mi.move)[0]:
+                    raw_branch = [best_move] + (mi.pv[: pv_cap - 1] if mi.pv else [mi.move])
+                    cand_seq, cand_end = self._validate_variation(raw_branch, pv_cap)
+                    if len(cand_seq) >= 2:
+                        branch_seq, b_branch_end = cand_seq, cand_end
+                    break
+
+        # 4. Shared crop bounds across all diagrams
+        last_move_gtp = self.board.move_history[-1][1] if self.board.move_history else None
+        all_coords: list[str] = []
+        if last_move_gtp and last_move_gtp != "pass":
+            all_coords.append(last_move_gtp)
+        all_coords.extend(best_seq)
+        all_coords.extend(alt_seq)
+        all_coords.extend(branch_seq)
+
+        shared_bounds = self.renderer.compute_shared_window(
+            self.board, coords=all_coords, region=region or "auto", crop_padding=2
+        )
+        bounds_gtp = format_bounds_gtp(*shared_bounds, self.board.size)
+
+        self._render_counter += 1
+        set_id = self._render_counter
+        set_dir = self.output_dir / f"textbook_{set_id:03d}"
+        set_dir.mkdir(parents=True, exist_ok=True)
+
+        diagrams: list[dict[str, Any]] = []
+        sim_boards: list[GoBoard] = []
+
+        # <1도> Question/current position (△ + A/B)
+        q_markers: dict[str, str] = {"A": best_move}
+        if alt_move:
+            q_markers["B"] = alt_move
+        tri_1 = [last_move_gtp] if (last_move_gtp and last_move_gtp != "pass") else None
+        m1 = self.renderer.render(
+            board=self.board,
+            output_path=set_dir / "diagram_1.png",
+            overlay="none",
+            markers=q_markers,
+            triangle_markers=tri_1,
+            fixed_bounds=shared_bounds,
+            style="textbook",
+            caption="1도",
+        )
+        diagrams.append(
+            {
+                "diagram_number": 1,
+                "label": "<1도>",
+                "role": "question_position",
+                "title_ko": "현재 국면 (후보 비교)",
+                "markers": q_markers,
+                "triangle": tri_1 or [],
+                "sequence": [],
+                "winrate_black": round(root_ana.winrate_black, 4),
+                "score_lead_black": round(root_ana.score_lead_black, 2),
+                "image_path": m1["image_path"],
+            }
+        )
+
+        # <2도> Failure / alternative move variation
+        if alt_seq and b_alt_end is not None and ana_alt is not None:
+            tri_2 = (
+                [last_move_gtp]
+                if (last_move_gtp and last_move_gtp != "pass" and last_move_gtp not in alt_seq)
+                else None
+            )
+            m2 = self.renderer.render(
+                board=self.board,
+                output_path=set_dir / "diagram_2.png",
+                overlay="variation",
+                variation=alt_seq,
+                triangle_markers=tri_2,
+                fixed_bounds=shared_bounds,
+                style="textbook",
+                caption="2도",
+            )
+            sim_boards.append(b_alt_end)
+            diagrams.append(
+                {
+                    "diagram_number": 2,
+                    "label": "<2도>",
+                    "role": "alternative_or_failure",
+                    "title_ko": f"비교·실패 변화도 ({alt_move})",
+                    "focus_move": alt_move,
+                    "sequence": alt_seq,
+                    "winrate_black": round(ana_alt.winrate_black, 4),
+                    "score_lead_black": round(ana_alt.score_lead_black, 2),
+                    "winrate_for_player": round(ana_alt.winrate_for(player), 4),
+                    "score_lead_for_player": round(ana_alt.score_lead_for(player), 2),
+                    "score_vs_best": score_vs_best,
+                    "region_tradeoff_alt_minus_best": region_tradeoff,
+                    "image_path": m2["image_path"],
+                }
+            )
+
+        # <3도> Best move variation
+        tri_3 = (
+            [last_move_gtp]
+            if (last_move_gtp and last_move_gtp != "pass" and last_move_gtp not in best_seq)
+            else None
+        )
+        m3 = self.renderer.render(
+            board=self.board,
+            output_path=set_dir / "diagram_3.png",
+            overlay="variation",
+            variation=best_seq,
+            triangle_markers=tri_3,
+            fixed_bounds=shared_bounds,
+            style="textbook",
+            caption="3도",
+        )
+        sim_boards.append(b_best_end)
+        diagrams.append(
+            {
+                "diagram_number": 3,
+                "label": "<3도>",
+                "role": "best_variation",
+                "title_ko": f"정답·최선 변화도 ({best_move})",
+                "best_move": best_move,
+                "sequence": best_seq,
+                "winrate_black": round(best_info.winrate_black, 4),
+                "score_lead_black": round(best_info.score_lead_black, 2),
+                "winrate_for_player": round(best_wr_p, 4),
+                "score_lead_for_player": round(best_score_p, 2),
+                "score_vs_best": 0.0,
+                "image_path": m3["image_path"],
+            }
+        )
+
+        # <4도> Opponent alternative reply branch (optional)
+        if branch_seq and b_branch_end is not None and ana_after_best is not None:
+            tri_4 = (
+                [last_move_gtp]
+                if (last_move_gtp and last_move_gtp != "pass" and last_move_gtp not in branch_seq)
+                else None
+            )
+            m4 = self.renderer.render(
+                board=self.board,
+                output_path=set_dir / "diagram_4.png",
+                overlay="variation",
+                variation=branch_seq,
+                triangle_markers=tri_4,
+                fixed_bounds=shared_bounds,
+                style="textbook",
+                caption="4도",
+            )
+            sim_boards.append(b_branch_end)
+            diagrams.append(
+                {
+                    "diagram_number": 4,
+                    "label": "<4도>",
+                    "role": "opponent_branch",
+                    "title_ko": f"상대 다른 응수 변화도 ({branch_seq[1]})",
+                    "sequence": branch_seq,
+                    "winrate_black": round(ana_after_best.winrate_black, 4),
+                    "score_lead_black": round(ana_after_best.score_lead_black, 2),
+                    "image_path": m4["image_path"],
+                }
+            )
+
+        sheet_meta = self.renderer.render_diagram_grid(
+            diagram_paths=[d["image_path"] for d in diagrams],
+            output_path=set_dir / "diagram_sheet.png",
+            cols=2,
+        )
+
+        out = {
+            "player": player,
+            "shared_bounds_gtp": bounds_gtp,
+            "root_winrate_black": round(root_ana.winrate_black, 4),
+            "root_score_lead_black": round(root_ana.score_lead_black, 2),
+            "best_move": best_move,
+            "alternative_move": alt_move,
+            "diagram_count": len(diagrams),
+            "diagrams": diagrams,
+            "sheet_image_path": sheet_meta["sheet_image_path"],
+        }
+        return self._record(
+            "build_textbook_diagrams",
+            {
+                "focus_move": focus_move,
+                "compare_move": compare_move,
+                "region": region,
+                "max_pv_len": pv_cap,
+                "visits": v,
+            },
+            out,
+            simulated_boards=sim_boards,
+            image_path=sheet_meta["sheet_image_path"],
+        )
+
+    def retrieve_textbook_principles(
+        self,
+        query: str,
+        domain: str | None = None,
+        level: str | None = None,
+        top_k: int = 3,
+    ) -> dict[str, Any]:
+        """Retrieve relevant principles from 표준기력체계교과서 KB using query + board context."""
+        latest_facts = None
+        for rec in reversed(self.trace):
+            if rec.tool_name == "analyze_position":
+                latest_facts = rec.result
+                break
+        inferred_tags = self.kb.infer_position_tags(self.board, latest_facts)
+        principles = self.kb.retrieve(
+            query=query,
+            domain=domain,
+            level=level,
+            position_tags=inferred_tags,
+            top_k=top_k,
+        )
+        out = {
+            "query": query,
+            "domain": domain,
+            "level": level,
+            "inferred_tags": inferred_tags,
+            "kb_size": len(self.kb.entries),
+            "principles": principles,
+        }
+        return self._record(
+            "retrieve_textbook_principles",
+            {"query": query, "domain": domain, "level": level, "top_k": top_k},
+            out,
+        )
+
     def dispatch(self, tool_name: str, arguments: dict[str, Any] | str | None = None) -> dict[str, Any]:
         """Dispatch a tool call by name and JSON/dict arguments."""
         if isinstance(arguments, str):
@@ -544,5 +908,20 @@ class BadukToolkit:
                 variation=args.get("variation"),
                 markers=args.get("markers"),
                 crop_padding=int(args.get("crop_padding", 2)),
+            )
+        if tool_name == "build_textbook_diagrams":
+            return self.build_textbook_diagrams(
+                focus_move=args.get("focus_move"),
+                compare_move=args.get("compare_move"),
+                region=args.get("region", "auto"),
+                max_pv_len=int(args.get("max_pv_len", 6)),
+                visits=args.get("visits"),
+            )
+        if tool_name == "retrieve_textbook_principles":
+            return self.retrieve_textbook_principles(
+                query=str(args.get("query", "")),
+                domain=args.get("domain"),
+                level=args.get("level"),
+                top_k=int(args.get("top_k", 3)),
             )
         raise ValueError(f"Unknown tool: {tool_name}")

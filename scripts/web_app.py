@@ -22,6 +22,7 @@ if str(ROOT / "scripts") not in sys.path:
 from _engine_loader import load_engine
 from baduk_coach.agent.coach import BadukCoachAgent
 from baduk_coach.agent.llm_backends import DeterministicToolPlannerBackend, OpenAICompatibleBackend
+from baduk_coach.agent.prompts import build_textbook_system_prompt
 from baduk_coach.core.sgf import board_at_move, load_sgf, parse_sgf
 from baduk_coach.tools.toolkit import BadukToolkit
 
@@ -118,12 +119,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .badge-pass { background: rgba(34,197,94,0.16); color: #86efac; border: 1px solid rgba(34,197,94,0.4); padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 700; }
     .badge-fail { background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 700; }
     .badge-tool { background: rgba(79,140,255,0.14); color: #a5c4ff; border: 1px solid rgba(79,140,255,0.3); padding: 2px 8px; border-radius: 6px; font-size: 11px; }
+    .badge-principle { background: rgba(102,158,204,0.18); color: #bae6fd; border: 1px solid rgba(102,158,204,0.45); padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+    .dia-pill { display: inline-block; background: #669ecc; color: #fff; font-weight: 700; font-size: 12px; padding: 1px 7px; border-radius: 5px; margin: 0 2px; vertical-align: baseline; }
+    .textbook-diagrams {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px;
+      margin: 12px 0; padding: 10px; background: #141822; border: 1px solid var(--border); border-radius: 10px;
+    }
+    .dia-card {
+      background: #ffffff; color: #1f2937; border-radius: 8px; padding: 8px;
+      display: flex; flex-direction: column; align-items: center; gap: 6px; border: 1px solid #cbd5e1;
+    }
+    .dia-card img { width: 100%; height: auto; border-radius: 4px; cursor: zoom-in; }
+    .dia-card-meta { font-size: 12px; font-weight: 700; color: #1e3a5f; text-align: center; line-height: 1.3; }
+    .dia-card-seq { font-size: 11px; color: #475569; text-align: center; word-break: break-word; }
+    .principle-cards { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+    .principle-card {
+      background: rgba(102,158,204,0.1); border-left: 3px solid #669ecc; border-radius: 6px;
+      padding: 8px 10px; font-size: 12px; color: #dbeafe;
+    }
     details.tool-trace { margin-top: 8px; font-size: 12px; color: var(--muted); }
     details.tool-trace pre {
       background: #0b0d12; padding: 10px; border-radius: 8px; overflow-x: auto; max-height: 240px; color: #cbd5e1;
     }
     .inline-renders { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-    .inline-renders img { max-height: 210px; border-radius: 6px; border: 1px solid var(--border); cursor: pointer; }
+    .inline-renders img { max-height: 210px; border-radius: 6px; border: 1px solid var(--border); cursor: zoom-in; }
     .composer { display: flex; gap: 8px; margin-top: 12px; }
     .composer input { flex: 1; padding: 10px 12px; font-size: 14px; }
 
@@ -200,32 +219,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
         <div class="card">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
-            <h3 style="margin:0;">자유 질문 & 꼬리 질문 에이전트 (7개 능동 검증 도구)</h3>
-            <div style="display:flex; gap:6px; align-items:center;">
+            <h3 style="margin:0;">표준기력체계교과서식 질문 & 코칭 (9개 능동 검증 도구)</h3>
+            <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+              <select id="skill-level-select" title="대상 학습자 기력">
+                <option value="입문">입문 (30~23급)</option>
+                <option value="초급">초급 (22~16급)</option>
+                <option value="중급" selected>중급 (15~7급)</option>
+                <option value="고급">고급 (6~1급)</option>
+                <option value="유단">유단 (1~6단)</option>
+              </select>
               <select id="backend-select" onchange="toggleApiInputs()">
-                <option value="planner" selected>로컬 KataGo + 7도구 능동 검증</option>
-                <option value="openai">OpenAI 호환 LLM + 7도구</option>
+                <option value="planner" selected>로컬 KataGo + 교과서 9도구</option>
+                <option value="openai">OpenAI / vLLM (Vast.ai Qwen) + 9도구</option>
               </select>
               <button class="btn" onclick="resetChat()">대화 초기화</button>
             </div>
           </div>
 
           <div id="api-config-box" class="controls-row hidden" style="margin-bottom:10px; padding:8px; background:var(--panel-2); border-radius:8px;">
-            <input type="text" id="api-base-url" value="https://api.openai.com/v1" placeholder="Base URL" style="flex:1;" />
-            <input type="text" id="api-model" value="gpt-4o-mini" placeholder="Model" style="width:140px;" />
-            <input type="password" id="api-key" placeholder="API Key (선택)" style="width:160px;" />
+            <input type="text" id="api-base-url" value="http://localhost:8000/v1" placeholder="http://localhost:8000/v1" style="flex:1;" />
+            <input type="text" id="api-model" value="Qwen/Qwen2.5-14B-Instruct" placeholder="Qwen/Qwen2.5-14B-Instruct" style="width:190px;" />
+            <input type="password" id="api-key" placeholder="API Key (vLLM이면 비워도 됨)" style="width:170px;" />
           </div>
 
           <div class="chips">
-            <button class="chip" onclick="sendPreset(this.innerText)">우변 R11 백 돌 그룹 지금 미생이야? 근거를 만들어야 해, 밖으로 뛰어야 해?</button>
-            <button class="chip" onclick="sendPreset(this.innerText)">여기서 흑이 Q12 대신 N14로 두면 실리와 세력 차이가 어떻게 돼?</button>
-            <button class="chip" onclick="sendPreset(this.innerText)">만약 흑이 Q12 두고 백이 O13으로 받으면 형세와 단수/활로 변화가 어떻게 돼?</button>
-            <button class="chip" onclick="sendPreset(this.innerText)">여기서 흑이 손 빼고 다른 곳(테누키)에 두면 백이 어디로 응징하고 몇 집 손해야?</button>
-            <button class="chip" onclick="sendPreset(this.innerText)">우상귀(M12:T19) 부분 수읽기만 국지적으로 보면 흑의 최선 수순이 어떻게 되나요?</button>
+            <button class="chip" onclick="sendPreset(this.innerText)">여기서 Q12 대신 N14로 두면 실리와 세력 차이가 어떻게 되나요? (&lt;1도&gt;~&lt;4도&gt; 비교)</button>
+            <button class="chip" onclick="sendPreset(this.innerText)">우변 R11 백 돌 그룹 지금 미생인가요? 근거 확보와 탈출 중 무엇이 정수인가요?</button>
+            <button class="chip" onclick="sendPreset(this.innerText)">만약 흑이 Q12 두고 백이 O13으로 받으면 모양과 단수·활로 변화가 어떻게 되나요?</button>
+            <button class="chip" onclick="sendPreset(this.innerText)">여기서 흑이 손 빼고 다른 곳(테누키)에 두면 백이 어디로 응징하고 몇 집 손해인가요?</button>
+            <button class="chip" onclick="sendPreset(this.innerText)">우상귀(M12:T19) 국지 수읽기에서 흑의 최선 수순과 나쁜 수를 비교해 주세요.</button>
           </div>
 
           <div class="chat-log" id="chat-log">
-            <div class="msg assistant">국면이 준비되었습니다. 위 예시 질문을 클릭하거나 직접 바둑 질문을 입력해 보세요. 답변마다 2~4개의 KataGo/규칙 도구를 능동 호출하고 <strong>HallucinationVerifier</strong>로 팩트를 검증합니다.</div>
+            <div class="msg assistant">국면이 준비되었습니다. 기력을 선택하고 질문을 입력하면 <strong>표준기력체계교과서</strong>처럼 <strong>&lt;1도&gt; 현재 국면 → &lt;2도&gt; 실패·대안 → &lt;3도&gt; 최선 정답(→ &lt;4도&gt; 분기)</strong> 비교 도면과 바둑 원리로 설명해 드립니다.</div>
           </div>
 
           <div class="composer">
@@ -266,6 +292,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="btn" onclick="closeSgfModal()">취소</button>
         <button class="btn primary" onclick="submitSgf()">불러오기</button>
       </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="zoom-modal" onclick="closeZoomModal()">
+    <div class="modal" style="width:min(760px, 95vw); text-align:center;" onclick="event.stopPropagation()">
+      <h3 id="zoom-title" style="margin-bottom:10px;">도면 크게 보기</h3>
+      <img id="zoom-img" style="max-width:100%; max-height:76vh; border-radius:8px; background:#fff;" />
+      <div style="margin-top:10px;"><button class="btn" onclick="closeZoomModal()">닫기</button></div>
     </div>
   </div>
 
@@ -326,6 +360,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
       await refreshBoard();
     }
 
+    function openZoomModal(src, title) {
+      document.getElementById('zoom-img').src = src;
+      document.getElementById('zoom-title').innerText = title || '도면 크게 보기';
+      document.getElementById('zoom-modal').classList.remove('hidden');
+    }
+    function closeZoomModal() {
+      document.getElementById('zoom-modal').classList.add('hidden');
+    }
+
+    function formatTextbookAnswer(txt) {
+      let safe = escapeHtml(txt);
+      safe = safe.replace(/&lt;(\d+도)&gt;/g, '<span class="dia-pill">&lt;$1&gt;</span>');
+      return safe;
+    }
+
     function appendMessage(role, content, meta=null) {
       const log = document.getElementById('chat-log');
       const div = document.createElement('div');
@@ -339,13 +388,34 @@ HTML_PAGE = r"""<!DOCTYPE html>
           const vBadge = v.passed
             ? `<span class="badge-pass">Verifier PASSED (${Number(v.total_score).toFixed(2)})</span>`
             : `<span class="badge-fail">Verifier FAILED (${Number(v.total_score).toFixed(2)})</span>`;
+          const pBadges = (meta.textbook_principles || [])
+            .slice(0, 2)
+            .map(p => `<span class="badge-principle">📘 ${escapeHtml(p.title)} (${escapeHtml(p.domain)} · ${escapeHtml(p.level)})</span>`)
+            .join('');
           const tools = (meta.tool_calls || []).map(t => `<span class="badge-tool">${escapeHtml(t.name)}</span>`).join('');
-          html += `<div class="msg-badges">${vBadge}${tools}</div>`;
+          html += `<div class="msg-badges">${vBadge}${pBadges}${tools}</div>`;
         }
-        html += `<div>${escapeHtml(content)}</div>`;
-        if (meta && meta.rendered_image_urls && meta.rendered_image_urls.length) {
+        if (meta && meta.diagrams && meta.diagrams.length) {
+          const ts = Date.now();
+          const cards = meta.diagrams.map(d => {
+            const seqTxt = (d.sequence && d.sequence.length) ? d.sequence.join(' → ') : (d.title_ko || '');
+            const url = `${d.image_url}?t=${ts}`;
+            const titleFull = `${d.label} ${d.title_ko || ''}`.trim();
+            return `
+              <div class="dia-card">
+                <img src="${url}" alt="${escapeHtml(titleFull)}" onclick="openZoomModal('${url}', '${escapeHtml(titleFull)}')" />
+                <div class="dia-card-meta">${escapeHtml(titleFull)}</div>
+                <div class="dia-card-seq">${escapeHtml(seqTxt)}</div>
+              </div>
+            `;
+          }).join('');
+          html += `<div class="textbook-diagrams">${cards}</div>`;
+        }
+        html += `<div>${formatTextbookAnswer(content)}</div>`;
+        if (meta && meta.rendered_image_urls && meta.rendered_image_urls.length && !(meta.diagrams && meta.diagrams.length)) {
+          const ts2 = Date.now();
           html += `<div class="inline-renders">` +
-            meta.rendered_image_urls.map(u => `<img src="${u}?t=${Date.now()}" title="도구 생성 크롭 이미지" />`).join('') +
+            meta.rendered_image_urls.map(u => `<img src="${u}?t=${ts2}" title="도구 생성 크롭 이미지" onclick="openZoomModal('${u}?t=${ts2}', '검증 보드 이미지')" />`).join('') +
             `</div>`;
         }
         if (meta && meta.tool_calls && meta.tool_calls.length) {
@@ -370,10 +440,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       input.value = '';
       appendMessage('user', q);
       btn.disabled = true;
-      btn.innerText = 'KataGo 검증 중...';
+      btn.innerText = 'KataGo + 교과서 검증 중...';
       try {
         const res = await api('/api/ask', 'POST', {
           question: q,
+          skill_level: document.getElementById('skill-level-select').value,
           backend: document.getElementById('backend-select').value,
           api_base_url: document.getElementById('api-base-url').value,
           api_model: document.getElementById('api-model').value,
@@ -552,16 +623,35 @@ class AppState:
         self.current_board_img = self._render_current_board()
         return self.state_dict()
 
+    def _to_file_url(self, p_str: str | None) -> str | None:
+        if not p_str:
+            return None
+        p = Path(p_str).resolve()
+        try:
+            rel = p.relative_to(ROOT).as_posix()
+            return f"/files/{rel}"
+        except ValueError:
+            return None
+
     def ask(self, payload: dict[str, Any]) -> dict[str, Any]:
         question = str(payload.get("question", "")).strip()
         if not question:
             raise ValueError("질문이 비어 있습니다.")
 
+        skill_level = str(payload.get("skill_level") or self.agent.skill_level or "중급")
+        if skill_level != self.agent.skill_level:
+            self.agent.skill_level = skill_level
+            self.agent.turn_context["skill_level"] = skill_level
+            new_sys = build_textbook_system_prompt(skill_level)
+            self.agent.system_prompt = new_sys
+            if self.agent.messages and self.agent.messages[0].get("role") == "system":
+                self.agent.messages[0]["content"] = new_sys
+
         backend_mode = payload.get("backend", "planner")
         if backend_mode == "openai":
             api_key = str(payload.get("api_key", "")).strip()
-            base_url = str(payload.get("api_base_url", "https://api.openai.com/v1")).strip()
-            model = str(payload.get("api_model", "gpt-4o-mini")).strip()
+            base_url = str(payload.get("api_base_url", "http://localhost:8000/v1")).strip()
+            model = str(payload.get("api_model", "Qwen/Qwen2.5-14B-Instruct")).strip()
             self.agent.backend = OpenAICompatibleBackend(
                 model=model, api_key=api_key, base_url=base_url
             )
@@ -571,17 +661,45 @@ class AppState:
         turn = self.agent.ask(question)
         img_urls: list[str] = []
         for p_str in turn.rendered_images:
-            p = Path(p_str).resolve()
-            try:
-                rel = p.relative_to(ROOT).as_posix()
-                img_urls.append(f"/files/{rel}")
-            except ValueError:
-                pass
+            url = self._to_file_url(p_str)
+            if url:
+                img_urls.append(url)
+
+        diagram_items: list[dict[str, Any]] = []
+        for d in turn.diagrams:
+            d_url = self._to_file_url(d.get("image_path"))
+            if d_url:
+                diagram_items.append(
+                    {
+                        "diagram_number": d.get("diagram_number"),
+                        "label": d.get("label"),
+                        "title_ko": d.get("title_ko"),
+                        "role": d.get("role"),
+                        "image_url": d_url,
+                        "sequence": d.get("sequence") or [],
+                        "score_vs_best": d.get("score_vs_best"),
+                    }
+                )
+
+        principles_out = [
+            {
+                "id": p.get("id"),
+                "title": p.get("title"),
+                "domain": p.get("domain"),
+                "level": p.get("level"),
+                "core_principle": p.get("core_principle"),
+                "key_terms": p.get("key_terms") or [],
+            }
+            for p in turn.textbook_principles
+        ]
 
         return {
             "answer": turn.answer,
+            "skill_level": skill_level,
             "tool_calls": turn.tool_calls,
             "rendered_image_urls": img_urls,
+            "diagrams": diagram_items,
+            "textbook_principles": principles_out,
             "verification": turn.verification.to_dict(),
         }
 

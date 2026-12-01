@@ -1,4 +1,4 @@
-"""OpenAI / Qwen2.5 / Qwen2.5-VL JSON-Schema definitions for all 7 active verification tools."""
+"""OpenAI / Qwen2.5 / Qwen2.5-VL JSON-Schema definitions for all 9 active verification & textbook tools."""
 
 TOOLS_SCHEMA = [
     {
@@ -154,6 +154,65 @@ TOOLS_SCHEMA = [
                     "crop_padding": {"type": "integer", "description": "Padding lines around crop (default 2)."},
                 },
                 "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "build_textbook_diagrams",
+            "description": (
+                "Generate a textbook-style multi-diagram comparison set (<1도> 현재 국면 △·A/B → <2도> 실패/대안 변화도 1,2,3 → "
+                "<3도> 최선 정답 변화도 1,2,3 → <4도> 상대 다른 응수 변화도) sharing one identical crop window and verified by KataGo."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "focus_move": {
+                        "type": "string",
+                        "description": "Optional suboptimal/candidate move GTP coordinate to contrast in <2도> (e.g. 'N14').",
+                    },
+                    "compare_move": {
+                        "type": "string",
+                        "description": "Optional second candidate move GTP coordinate (e.g. 'Q12').",
+                    },
+                    "region": {
+                        "type": "string",
+                        "description": "Crop region ('auto', '우상귀', 'K1:T10', etc., default 'auto').",
+                    },
+                    "max_pv_len": {
+                        "type": "integer",
+                        "description": "Maximum numbered moves per variation diagram (default 6).",
+                    },
+                    "visits": {"type": "integer", "description": "Optional KataGo visits per branch."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "retrieve_textbook_principles",
+            "description": (
+                "Retrieve relevant Korean Go principles, domain taxonomy, and terminology from the "
+                "표준기력체계교과서(상/하) knowledge base tailored to the user question, skill level, and board features."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "User question or Go concept query in Korean."},
+                    "domain": {
+                        "type": "string",
+                        "description": "Optional domain: 전반 지식, 포석, 귀의 접전, 행마, 중반전, 사활, 끝내기.",
+                    },
+                    "level": {
+                        "type": "string",
+                        "description": "Optional skill level: 입문, 초급, 중급, 고급, 유단.",
+                    },
+                    "top_k": {"type": "integer", "description": "Number of principles to return (default 3)."},
+                },
+                "required": ["query"],
             },
         },
     },

@@ -365,11 +365,15 @@ class DeterministicToolPlannerBackend(LLMBackend):
         # Follow-up coordinate inheritance if user didn't repeat a stone coordinate
         last_weak = turn_context.get("last_weak_anchor")
         last_coords = turn_context.get("last_coords") or []
+        skill_level = str(turn_context.get("skill_level") or "중급")
+
+        _add("retrieve_textbook_principles", {"query": user_text, "level": skill_level, "top_k": 3})
 
         if intents["local"]:
             bounds = intents["bounds_str"] or intents["named_region"] or f"{valid_coords[0]}:{valid_coords[1]}"
             _add("solve_local_region", {"bounds": bounds, "until_depth": 6})
             _add("analyze_position", {"top_k": 5})
+            _add("build_textbook_diagrams", {"region": bounds, "max_pv_len": 6})
             _add("render_board_image", {"overlay": "ownership", "region": bounds})
             return calls
 
@@ -377,6 +381,7 @@ class DeterministicToolPlannerBackend(LLMBackend):
             ma, mb = valid_coords[0], valid_coords[1]
             _add("analyze_position", {"top_k": 5})
             _add("compare_moves", {"move_a": ma, "move_b": mb})
+            _add("build_textbook_diagrams", {"focus_move": mb, "compare_move": ma, "region": "auto", "max_pv_len": 6})
             _add("render_board_image", {"overlay": "ownership", "region": "auto", "markers": {"A": ma, "B": mb}})
             return calls
 
@@ -387,6 +392,8 @@ class DeterministicToolPlannerBackend(LLMBackend):
                 seq_moves = seq_moves[1:]
             _add("analyze_position", {"top_k": 5})
             _add("simulate_sequence", {"moves": seq_moves, "analyze_end": True})
+            focus_mv = seq_moves[0] if seq_moves else None
+            _add("build_textbook_diagrams", {"focus_move": focus_mv, "region": "auto", "max_pv_len": 6})
             _add("render_board_image", {"overlay": "ownership+variation", "region": "auto", "variation": seq_moves})
             return calls
 
@@ -408,16 +415,18 @@ class DeterministicToolPlannerBackend(LLMBackend):
                 _add("check_group_vitality", {"stone": target_stone})
             if intents["tenuki"] or "어디" in user_text or "손" in user_text:
                 _add("probe_tenuki", {})
+            _add("build_textbook_diagrams", {"region": intents["named_region"] or "auto", "max_pv_len": 6})
             _add("render_board_image", {"overlay": "weak_groups", "region": "auto"})
             return calls
 
         if intents["tenuki"]:
             _add("analyze_position", {"top_k": 5})
             _add("probe_tenuki", {})
+            _add("build_textbook_diagrams", {"region": intents["named_region"] or "auto", "max_pv_len": 6})
             _add("render_board_image", {"overlay": "ownership", "region": "auto"})
             return calls
 
-        # General / follow-up question: analyze + probe_tenuki + optional vitality + render
+        # General / follow-up question: analyze + probe_tenuki + optional vitality + textbook diagrams + render
         _add("analyze_position", {"top_k": 5})
         if valid_coords and board.stone_at(valid_coords[0]) is not None:
             _add("check_group_vitality", {"stone": valid_coords[0]})
@@ -426,6 +435,12 @@ class DeterministicToolPlannerBackend(LLMBackend):
         elif last_coords and any(k in user_text for k in ("그 수", "대신", "그럼")):
             _add("simulate_sequence", {"moves": last_coords[:2], "analyze_end": True})
         _add("probe_tenuki", {})
+        focus_legal = (
+            valid_coords[0]
+            if (valid_coords and board.is_legal(board.to_play, valid_coords[0])[0])
+            else None
+        )
+        _add("build_textbook_diagrams", {"focus_move": focus_legal, "region": intents["named_region"] or "auto", "max_pv_len": 6})
         _add("render_board_image", {"overlay": "all", "region": intents["named_region"] or "auto"})
         return calls
 
@@ -442,27 +457,109 @@ class DeterministicToolPlannerBackend(LLMBackend):
         lines: list[str] = []
         player_ko = "흑" if board.to_play == "B" else "백"
 
+        kb_res = by_name.get("retrieve_textbook_principles") or {}
+        principles = kb_res.get("principles") or []
         ana = by_name.get("analyze_position")
-        if ana:
+        dia_res = by_name.get("build_textbook_diagrams") or {}
+        diagrams = dia_res.get("diagrams") or []
+        cmp_res = by_name.get("compare_moves")
+        sim_res = by_name.get("simulate_sequence")
+        vit = by_name.get("check_group_vitality")
+        ten = by_name.get("probe_tenuki")
+        loc = by_name.get("solve_local_region")
+
+        # 1. 핵심 원리
+        if principles:
+            p0 = principles[0]
+            lines.append(
+                f"### 📘 핵심 원리 — {p0['title']} ({p0['domain']} · {p0['level']})\n"
+                f"{p0['core_principle']}"
+            )
+        else:
+            lines.append("### 📘 핵심 원리\n부분의 수읽기와 판 전체의 실리·세력·선수 관계를 함께 비교해 최적의 응수를 선택해야 합니다.")
+
+        # 2. <1도> 현재 장면 진단
+        d1 = next((d for d in diagrams if d.get("diagram_number") == 1), None)
+        d2 = next((d for d in diagrams if d.get("diagram_number") == 2), None)
+        d3 = next((d for d in diagrams if d.get("diagram_number") == 3), None)
+        d4 = next((d for d in diagrams if d.get("diagram_number") == 4), None)
+
+        if d1:
+            tri_txt = f"직전 수 △({', '.join(d1['triangle'])}) 이후 " if d1.get("triangle") else ""
+            mk = d1.get("markers") or {}
+            ab_txt = ", ".join(f"{k}={v}" for k, v in mk.items())
+            eval_txt = ""
+            if ana:
+                wr_b = ana["winrate_black"] * 100.0
+                sc_b = ana["score_lead_black"]
+                lead_str = f"흑 +{abs(sc_b):.1f}집 우세" if sc_b >= 0 else f"백 +{abs(sc_b):.1f}집 우세"
+                eval_txt = f" 현재 **{player_ko} 차례**이며, KataGo 분석 기준 흑 승률 {wr_b:.1f}% ({lead_str})입니다."
+            vit_short = ""
+            if vit and "group" in vit:
+                g = vit["group"]
+                g_ko = "흑" if g["color"] == "B" else "백"
+                vit_short = (
+                    f" 특히 `{g['anchor']}` {g_ko}돌 그룹(활로 {g['liberty_count']}개, 확정 눈 {g['true_eye_count']}개)은 "
+                    f"**{vit['advice_summary_ko']}** 상태입니다."
+                )
+            lines.append(
+                f"\n**<1도>** {tri_txt}{player_ko}이 선택할 주요 후보({ab_txt})를 비교한 장면입니다.{eval_txt}{vit_short}"
+            )
+        elif ana:
             wr_b = ana["winrate_black"] * 100.0
             sc_b = ana["score_lead_black"]
-            if sc_b >= 0:
-                lead_str = f"흑 +{abs(sc_b):.1f}집 우세"
-            else:
-                lead_str = f"백 +{abs(sc_b):.1f}집 우세"
+            lead_str = f"흑 +{abs(sc_b):.1f}집 우세" if sc_b >= 0 else f"백 +{abs(sc_b):.1f}집 우세"
             lines.append(
-                f"현재 국면은 **{player_ko} 차례**이며, KataGo 분석 기준 **흑 승률 {wr_b:.1f}% ({lead_str})**입니다."
+                f"\n현재 국면은 **{player_ko} 차례**이며, KataGo 분석 기준 **흑 승률 {wr_b:.1f}% ({lead_str})**입니다."
             )
-            tops = ana.get("top_moves") or []
-            if tops:
-                top0 = tops[0]
-                pv_str = " → ".join(top0.get("pv", [])[:5])
-                lines.append(f"- **AI 1순위 추천수: {top0['move']}** (예상 진행: `{pv_str}`)")
 
-        cmp_res = by_name.get("compare_moves")
+        # 3. <2도> 실패 / 대안 변화도
+        if d2:
+            seq2 = " → ".join(d2.get("sequence") or [])
+            sc2_b = d2["score_lead_black"]
+            wr2_b = d2["winrate_black"] * 100.0
+            side2 = "흑" if sc2_b >= 0 else "백"
+            diff2 = d2.get("score_vs_best", 0.0)
+            loss_txt = (
+                f"최선 대비 **{abs(diff2):.1f}집 손해**입니다."
+                if diff2 < -0.2
+                else f"최선과 **{abs(diff2):.1f}집 차이**로 비교해 볼 수 있습니다."
+            )
+            trade2 = d2.get("region_tradeoff_alt_minus_best") or {}
+            reg_notes = [
+                f"{v['label_ko']}({v['delta_for_player']:+.1f}집)"
+                for v in list(trade2.values())[:2]
+                if abs(v.get("delta_for_player", 0.0)) >= 0.3
+            ]
+            trade_txt = f" 구역별로는 {', '.join(reg_notes)} 변화가 생깁니다." if reg_notes else ""
+            lines.append(
+                f"\n**<2도>** 대안인 `{d2.get('focus_move')}`로 진행하면 `{seq2}` 수순이 예상되며, "
+                f"흑 승률 {wr2_b:.1f}%({side2} +{abs(sc2_b):.1f}집 우세)로 {loss_txt}{trade_txt}"
+            )
+
+        # 4. <3도> 정답 / 최선 변화도
+        if d3:
+            seq3 = " → ".join(d3.get("sequence") or [])
+            sc3_b = d3["score_lead_black"]
+            wr3_b = d3["winrate_black"] * 100.0
+            side3 = "흑" if sc3_b >= 0 else "백"
+            lines.append(
+                f"\n**<3도>** 여기서는 추천수: `{d3.get('best_move')}`로 두는 것이 정수입니다. "
+                f"`{seq3}`의 수순으로 진행되면 흑 승률 {wr3_b:.1f}%({side3} +{abs(sc3_b):.1f}집 우세)로 균형을 가장 잘 잡을 수 있습니다."
+            )
+
+        # 5. <4도> 상대 다른 응수 분기
+        if d4:
+            seq4 = " → ".join(d4.get("sequence") or [])
+            lines.append(
+                f"\n**<4도>** 만약 상대가 다른 수로 응수하더라도 `{seq4}`로 받아 두터움과 실리를 함께 확보할 수 있습니다."
+            )
+
+        # 6. 질문별 정밀 도구 근거 보강
+        detail_lines: list[str] = []
         if cmp_res:
             if "error" in cmp_res:
-                lines.append(
+                detail_lines.append(
                     f"- **착수 검증 오류**: 요청하신 수 중 합법이 아닌 수가 있습니다 "
                     f"({cmp_res['move_a']['move']}: {cmp_res['move_a']['reason']}, "
                     f"{cmp_res['move_b']['move']}: {cmp_res['move_b']['reason']})."
@@ -472,33 +569,23 @@ class DeterministicToolPlannerBackend(LLMBackend):
                 mb = cmp_res["move_b"]
                 diff = cmp_res["score_diff_a_minus_b"]
                 better = cmp_res["better_move"]
-                lines.append(
-                    f"- **두 수 비교 (`{ma['move']}` vs `{mb['move']}`)**: `{better}` 쪽이 **{abs(diff):.1f}집** 더 유리합니다."
+                detail_lines.append(
+                    f"- **두 수 정밀 비교 (`{ma['move']}` vs `{mb['move']}`)**: `{better}` 쪽이 **{abs(diff):.1f}집** 더 유리합니다."
                 )
-                lines.append(
-                    f"  - `{ma['move']}`: {player_ko} 기준 승률 {ma['winrate_for_player']*100:.1f}%, "
+                detail_lines.append(
+                    f"  - `{ma['move']}`: 흑 승률 {ma['winrate_black']*100:.1f}%, "
                     f"{'흑' if ma['score_lead_black'] >= 0 else '백'} +{abs(ma['score_lead_black']):.1f}집 우세 | "
-                    f"상대 최선 응수: `{ma['best_opponent_reply']}` ({' → '.join(ma['opponent_continuation_pv'][:4])})"
+                    f"상대 최선 응수 `{ma['best_opponent_reply']}` (`{' → '.join(ma['opponent_continuation_pv'][:4])}`)"
                 )
-                lines.append(
-                    f"  - `{mb['move']}`: {player_ko} 기준 승률 {mb['winrate_for_player']*100:.1f}%, "
+                detail_lines.append(
+                    f"  - `{mb['move']}`: 흑 승률 {mb['winrate_black']*100:.1f}%, "
                     f"{'흑' if mb['score_lead_black'] >= 0 else '백'} +{abs(mb['score_lead_black']):.1f}집 우세 | "
-                    f"상대 최선 응수: `{mb['best_opponent_reply']}` ({' → '.join(mb['opponent_continuation_pv'][:4])})"
+                    f"상대 최선 응수 `{mb['best_opponent_reply']}` (`{' → '.join(mb['opponent_continuation_pv'][:4])}`)"
                 )
-                trade = cmp_res.get("region_tradeoff_a_minus_b") or {}
-                if trade:
-                    reg_notes = [
-                        f"{v['label_ko']}({v['delta_for_player']:+.1f}집)"
-                        for v in list(trade.values())[:3]
-                        if abs(v["delta_for_player"]) >= 0.3
-                    ]
-                    if reg_notes:
-                        lines.append(f"  - **실리/세력 구역 변화(`{ma['move']}` 기준)**: {', '.join(reg_notes)}")
 
-        sim_res = by_name.get("simulate_sequence")
         if sim_res:
             if not sim_res["sequence_valid"]:
-                lines.append(f"- **가상 수순 규칙 오류**: `{sim_res['abort_reason']}` 단계에서 둘 수 없는 수입니다.")
+                detail_lines.append(f"- **가상 수순 규칙 오류**: `{sim_res['abort_reason']}` 단계에서 둘 수 없는 수입니다.")
             else:
                 ev = sim_res.get("evaluation") or {}
                 caps = sim_res.get("total_captured_during_sim", {})
@@ -512,47 +599,32 @@ class DeterministicToolPlannerBackend(LLMBackend):
                     if s.get("self_atari"):
                         extra.append("자충/단수")
                     steps_txt.append(f"{s['color']} {s['move']}" + (f"({', '.join(extra)})" if extra else ""))
-                lines.append(f"- **가상 수순 검증**: {' → '.join(steps_txt)}")
+                detail_lines.append(f"- **가상 수순 검증**: {' → '.join(steps_txt)}")
                 if ev:
                     end_sc = ev["end_score_lead_black"]
                     end_wr_b = ev["end_winrate_black"] * 100.0
                     end_side = "흑" if end_sc >= 0 else "백"
-                    lines.append(
-                        f"  - 수순 종료 후 형세 변화: {ev['score_delta_for_root_player']:+.1f}집 "
+                    detail_lines.append(
+                        f"  - 종료 후 변화: {ev['score_delta_for_root_player']:+.1f}집 "
                         f"(종료 시점 흑 승률 {end_wr_b:.1f}%, {end_side} +{abs(end_sc):.1f}집 우세)"
                     )
-                    if ev.get("best_continuation"):
-                        nxt = ev["best_continuation"][0]
-                        lines.append(f"  - 이어지는 최선 응수: `{nxt['move']}` ({' → '.join(nxt.get('pv', [])[:4])})")
                 if caps.get("B", 0) or caps.get("W", 0):
-                    lines.append(f"  - 수순 중 포획: 흑 {caps.get('B', 0)}점 / 백 {caps.get('W', 0)}점")
+                    detail_lines.append(f"  - 수순 중 포획: 흑 {caps.get('B', 0)}점 / 백 {caps.get('W', 0)}점")
 
-        vit = by_name.get("check_group_vitality")
-        if vit:
-            if "error" in vit:
-                lines.append(f"- **돌 그룹 확인**: `{vit['stone']}` 위치에는 돌이 없습니다.")
-            else:
-                g = vit["group"]
-                color_ko = "흑" if g["color"] == "B" else "백"
-                own = vit["current_ownership"]["mean_ownership"]
-                f_def = vit["if_friendly_defends_first"]
-                o_atk = vit["if_opponent_attacks_first"]
-                lines.append(
-                    f"- **그룹 사활·생존 분석 (`{g['anchor']}` {color_ko}돌 {g['stone_count']}점)**: "
-                    f"{g['anchor']} 활로 {g['liberty_count']}개, 확정 눈 {g['true_eye_count']}개, "
-                    f"현재 KataGo 생존도(Ownership) `{own:+.2f}` → **{vit['advice_summary_ko']}**"
-                )
-                lines.append(
-                    f"  - 아군 선공 보강 시 `{f_def['best_move']}` (예상 생존도 `{f_def['resulting_group_ownership']:+.2f}`) vs "
-                    f"상대 선공 공격 시 `{o_atk['best_move']}` (생존도 `{o_atk['resulting_group_ownership']:+.2f}`, "
-                    f"생사 변동폭 `{vit['vitality_swing']:.2f}`)"
-                )
-                if vit.get("ladder_check") and vit["ladder_check"].get("can_capture"):
-                    lines.append(
-                        f"  - **축(Shicho) 주의**: `{vit['ladder_check']['attacker_first_move']}`로 몰면 축에 걸립니다."
-                    )
+        if vit and "group" in vit:
+            g = vit["group"]
+            f_def = vit["if_friendly_defends_first"]
+            o_atk = vit["if_opponent_attacks_first"]
+            detail_lines.append(
+                f"- **사활·활로 검증 (`{g['anchor']}`)**: {g['anchor']} 활로 {g['liberty_count']}개, 확정 눈 {g['true_eye_count']}개, "
+                f"아군 방어 `{f_def['best_move']}`(생존도 `{f_def['resulting_group_ownership']:+.2f}`) vs "
+                f"상대 공격 `{o_atk['best_move']}`(생존도 `{o_atk['resulting_group_ownership']:+.2f}`)"
+            )
+            if vit.get("ladder_check") and vit["ladder_check"].get("can_capture"):
+                detail_lines.append(f"  - **축 주의**: `{vit['ladder_check']['attacker_first_move']}`로 몰면 축에 걸립니다.")
+        elif vit and "error" in vit:
+            detail_lines.append(f"- **돌 그룹 확인**: `{vit['stone']}` 위치에는 돌이 없습니다.")
 
-        ten = by_name.get("probe_tenuki")
         if ten:
             urg_map = {
                 "urgent_sente": "절대 선수(손을 빼면 큰 손실)",
@@ -561,38 +633,29 @@ class DeterministicToolPlannerBackend(LLMBackend):
             }
             reg = ten.get("largest_impacted_region") or {}
             reg_txt = f", 주요 타격 구역: {reg.get('label_ko', '')}" if reg else ""
-            lines.append(
+            detail_lines.append(
                 f"- **손빼기(테누키) 검증**: 손 뺐을 때 기대 손실 **{ten['tenuki_point_loss']:.1f}집** "
                 f"(승률 {ten['tenuki_winrate_drop']*100:.1f}%p 하락) → **{urg_map.get(ten['urgency'], ten['urgency'])}**"
             )
             if ten.get("opponent_punishment_move"):
-                lines.append(
+                detail_lines.append(
                     f"  - 상대 응징 급소: `{ten['opponent_punishment_move']}` "
                     f"(`{' → '.join(ten.get('opponent_punishment_pv', [])[:4])}`{reg_txt})"
                 )
 
-        loc = by_name.get("solve_local_region")
         if loc:
             tops = loc.get("local_top_moves") or []
             top_txt = ", ".join(f"{m['move']}({'→'.join(m.get('pv', [])[:3])})" for m in tops[:3])
-            lines.append(
-                f"- **국지 수읽기 (`{loc['bounds_gtp']}`, `allowMoves` 깊이 {loc['until_depth']}수 제한)**: "
-                f"추천 국지 수순: {top_txt}"
+            detail_lines.append(
+                f"- **국지 수읽기 (`{loc['bounds_gtp']}`, `allowMoves` 깊이 {loc['until_depth']}수)**: {top_txt}"
             )
 
-        if ana and ana.get("weak_groups") and not vit:
-            wg0 = ana["weak_groups"][0]
-            wg_ko = "흑" if wg0["color"] == "B" else "백"
-            lines.append(
-                f"- **주목할 미생마**: {wg0['region_ko']} `{wg0['anchor']}` {wg_ko}돌 "
-                f"(활로 {wg0['liberties']}개, 확정 눈 {len(wg0['true_eyes'])}개, Ownership `{wg0['mean_ownership']:+.2f}`)"
-            )
+        if detail_lines:
+            lines.append("\n**🔍 KataGo·규칙 교차 검증 근거**")
+            lines.extend(detail_lines)
 
-        img_res = by_name.get("render_board_image")
-        if img_res:
-            lines.append(
-                f"- **시각 검증 이미지**: `{img_res['bounds_gtp']}` 영역 ({img_res['overlay']} 오버레이) 생성 완료."
-            )
+        if principles:
+            lines.append(f"\n> **정리:** {principles[0]['core_principle']}")
 
         return "\n".join(lines)
 

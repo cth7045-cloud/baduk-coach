@@ -1,4 +1,4 @@
-"""Tests for all 7 BadukToolkit verification tools and Pillow board+heatmap rendering."""
+"""Tests for all 9 BadukToolkit verification & textbook tools and Pillow board+heatmap rendering."""
 
 from pathlib import Path
 
@@ -10,7 +10,7 @@ from baduk_coach.tools.schemas import TOOLS_SCHEMA
 from baduk_coach.tools.toolkit import BadukToolkit
 
 
-def test_all_7_tools_and_vision_outputs(tmp_path: Path):
+def test_all_9_tools_and_vision_outputs(tmp_path: Path):
     sgf_path = Path(__file__).resolve().parent.parent / "data" / "sample_games" / "pro_commented_sample.sgf"
     game = load_sgf(sgf_path)
     board, _ = board_at_move(game, 34)
@@ -18,7 +18,7 @@ def test_all_7_tools_and_vision_outputs(tmp_path: Path):
     engine = HeuristicFallbackEngine()
     tk = BadukToolkit(board=board, engine=engine, output_dir=tmp_path, default_visits=30)
 
-    assert len(TOOLS_SCHEMA) == 7
+    assert len(TOOLS_SCHEMA) == 9
 
     # 1. analyze_position
     r1 = tk.dispatch("analyze_position", {"top_k": 4})
@@ -55,4 +55,16 @@ def test_all_7_tools_and_vision_outputs(tmp_path: Path):
         assert im.size == (r7["width"], r7["height"])
         assert im.width > 200 and im.height > 200
 
-    assert len(tk.trace) == 7
+    # 8. retrieve_textbook_principles
+    r8 = tk.dispatch("retrieve_textbook_principles", {"query": "미생마 근거 확보와 탈출", "level": "중급", "top_k": 3})
+    assert len(r8["principles"]) == 3
+    assert any("미생" in p["title"] or "미생" in p["core_principle"] for p in r8["principles"])
+
+    # 9. build_textbook_diagrams
+    r9 = tk.dispatch("build_textbook_diagrams", {"focus_move": "N14", "compare_move": "Q12", "region": "auto"})
+    assert 3 <= r9["diagram_count"] <= 4
+    assert Path(r9["sheet_image_path"]).exists()
+    for d in r9["diagrams"]:
+        assert Path(d["image_path"]).exists()
+
+    assert len(tk.trace) == 9
